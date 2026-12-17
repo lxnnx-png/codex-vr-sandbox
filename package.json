@@ -1,0 +1,21 @@
+{
+  "name": "spatial",
+  "version": "1.0.0",
+  "description": "Spatial Windows Sandbox",
+  "main": "server.mjs",
+  "scripts": {
+    "test": "node test.mjs",
+    "start": "node server.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "type": "commonjs",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "cannon-es": "0.20.0",
+    "playwright-core": "1.66.0",
+    "three": "0.187.0",
+    "ws": "8.23.3",
+    "zod": "4.6.7"
+  }
+}

@@ -126,3 +126,8 @@ Für einen neuen Typ kind in world.mjs erweitern, Felder validieren, in scene.js
 ## Offizielle Grundlagen
 
 [Codex CLI](https://developers.openai.com/codex/noninteractive/) · [MCP-Konfiguration](https://developers.openai.com/codex/mcp/) · [Unity OpenXR](https://docs.unity3d.com/6000.0/Documentation/Manual/com.unity.xr.openxr.html) · [XR Interaction Toolkit](https://docs.unity3d.com/6000.0/Documentation/Manual/com.unity.xr.interaction.toolkit.html) · [WebXR](https://developer.mozilla.org/en-US/docs/Web/API/WebXR_Device_API) · [WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/)
+
+
+
+
+

@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="de">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><link rel="icon" href="data:," /><title>Spatial</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      overflow: hidden;
+      font:
+        14px "Segoe UI",
+        sans-serif;
+      color: #22283a;
+      background: #edeef2;
+    }
+    canvas {
+      display: block;
+    }
+    header,
+    footer,
+    aside,
+    #dot,
+    #tip {
+      position: fixed;
+      z-index: 2;
+    }
+    header {
+      inset: 26px 32px auto;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    strong {
+      font-size: 23px;
+      letter-spacing: -1px;
+    }
+    small,
+    #tip {
+      color: #535d70;
+      font-size: 12px;
+    }
+    #badge {
+      margin-right: auto;
+      border-left: 1px solid #9996;
+      padding-left: 14px;
+    }
+    .glass,
+    header button {
+      background: linear-gradient(120deg, #ffffffdd, #f3f6ffd4);
+      backdrop-filter: blur(24px);
+      box-shadow:
+        0 12px 40px #2734521c,
+        inset 0 1px white;
+      border: 1px solid #ffffffac;
+      border-radius: 24px;
+    }
+    button,
+    input,
+    select {
+      border: none;
+      background: #68759b12;
+      padding: 11px 15px;
+      border-radius: 14px;
+      color: inherit;
+      font: inherit;
+      transition: 0.18s;
+      min-width: 0;
+    }
+    button,
+    select {
+      cursor: pointer;
+    }
+    button:hover,
+    .on {
+      background: #fff;
+      box-shadow: 0 3px 12px #33446617;
+    }
+    button:active {
+      transform: scale(0.96);
+    }
+    .dark,
+    .dark:hover {
+      background: #24293b;
+      color: white;
+    }
+    button:disabled {
+      opacity: 0.5;
+    }
+    footer {
+      bottom: 42px;
+      width: min(620px, 96%);
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 10px;
+    }
+    nav,
+    form,
+    .row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    nav {
+      justify-content: space-between;
+    }
+    nav button {
+      flex: auto;
+      background: none;
+      font-size: 13px;
+    }
+    form {
+      background: #ffffffbe;
+      padding: 6px;
+      border-radius: 17px;
+      margin-top: 8px;
+    }
+    #query {
+      background: none;
+      outline: none;
+      flex: 1;
+      font-size: 16px;
+    }
+    #go {
+      font-size: 20px;
+      padding: 8px 15px;
+    }
+    #status {
+      max-height: 105px;
+      overflow: auto;
+      white-space: pre-wrap;
+      padding: 10px;
+      overflow-wrap: anywhere;
+    }
+    #status:empty {
+      display: none;
+    }
+    aside {
+      right: 25px;
+      top: 92px;
+      width: 292px;
+      padding: 18px;
+      max-height: 65vh;
+      overflow: auto;
+    }
+    h3 {
+      margin: 0 0 13px;
+    }
+    .row > * {
+      flex: 1;
+      width: 0;
+    }
+    .row {
+      margin: 8px 0;
+    }
+    label {
+      display: block;
+      margin: 10px 0 5px;
+    }
+    input[type="color"] {
+      height: 40px;
+      padding: 4px;
+    }
+    #dot {
+      top: 50%;
+      left: 50%;
+      width: 7px;
+      height: 7px;
+      background: white;
+      border-radius: 50%;
+      box-shadow: 0 0 0 1px #232b4399;
+      transform: translate(-50%, -50%);
+    }
+    #tip {
+      bottom: 13px;
+      left: 50%;
+      transform: translateX(-50%);
+      white-space: nowrap;
+    }
+    body.play footer,
+    body.play aside,
+    body.play header {
+      display: none;
+    }
+    #panel:not(:empty) {
+      padding: 12px;
+    }
+    svg {
+      vertical-align: middle;
+    }
+    #ref {
+      color: #5d52ad;
+    }
+    video {
+      width: 100%;
+    }
+    #mic.active {
+      background: #ffc9c9;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/three/build/three.module.js",
+        "three/addons/": "/three/examples/jsm/"
+      }
+    }
+  </script>
+  <header>
+    <svg
+      width="35"
+      height="38"
+      viewBox="0 0 36 40"
+      fill="none"
+      stroke="#23293c"
+      stroke-width="2.6"
+      stroke-linejoin="round"
+    >
+      <path
+        d="M18 2 34 11 18 20 2 11Z M2 18 18 27 34 18 M2 25 18 34 34 25"
+      /></svg
+    ><strong>Spatial</strong><small id="badge">Verbinde …</small
+    ><button id="undo" title="Rückgängig">↶</button
+    ><button id="redo" title="Wiederholen">↷</button
+    ><button id="vr">VR starten</button
+    ><button id="play" class="dark">Raum betreten　↗</button>
+  </header>
+  <div id="dot"></div>
+  <aside class="glass" hidden></aside>
+  <footer class="glass">
+    <nav></nav>
+    <div id="panel"></div>
+    <div id="status"></div>
+    <form>
+      <button type="button" id="add" title="Datei importieren">＋</button
+      ><input
+        id="query"
+        autocomplete="off"
+        placeholder="Was möchtest du erschaffen?"
+      /><button type="button" id="mic" title="Zum Sprechen halten">
+        <svg
+          width="16"
+          height="18"
+          viewBox="0 0 18 22"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.7"
+        >
+          <rect x="6" y="1" width="6" height="12" rx="3" />
+          <path d="M2 9a7 7 0 0014 0M9 16v5M5 21h8" />
+        </svg></button
+      ><button class="dark" id="go">↑</button>
+    </form>
+    <button id="ref" hidden></button>
+  </footer>
+  <div id="tip">
+    Klick in den Raum zum Bewegen　 ·　 Esc für das Menü　 ·　 V zum Sprechen
+  </div>
+  <input
+    hidden
+    type="file"
+    id="file"
+    accept=".png,.jpeg,.jpg,.webp,.glb,.mp4,.webm,.json"
+  />
+  <script type="module" src="/app.js"></script>
+</html>

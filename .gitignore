@@ -1,0 +1,13 @@
+node_modules/
+data/
+Unity/Library/
+Unity/Logs/
+Unity/Temp/
+Unity/Obj/
+Unity/UserSettings/
+Unity/Builds/
+
+/Windows/
+/WindowsLive/
+.env
+.env.*
