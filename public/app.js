@@ -23,6 +23,8 @@ let selected = null,
   hit,
   world,
   slots,
+  saves = [],
+  generation,
   slot,
   ref,
   busy,
@@ -114,14 +116,26 @@ function choose(id) {
 socket.onmessage = (e) => {
   let m = JSON.parse(e.data);
   if (m.world) {
+    const changed = generation != null && generation !== m.roomGeneration;
+    generation = m.roomGeneration;
+    saves = m.saves || [];
     world = m.world;
     slot = m.slot;
     slots = m.slots;
     $("#badge").textContent = slot + "　·　Lokal";
-    sync(world);
+    if (changed) {
+      held = selected = null;
+      const room = world.rooms[0];
+      const [x,y,z] = room?.pos || [0,0,0];
+      player.position.set(x,y+.84,z+Math.min(3,(room?.size[2] || 12)/4));
+      player.velocity.setZero();
+    }
+    sync(world,changed);
+    if (held && items.get(held.o.id) !== held) held = null;
     choose(selected);
     if (tab === 2 || tab === 1) menu(tab);
   }
+  if (m.roomInfo) msg(m.roomInfo);
   if (m.error) msg(m.error);
   if ("status" in m) {
     busy = m.busy;
@@ -226,8 +240,28 @@ function menu(n) {
     let s = document.createElement("select");
     slots.forEach((v) => s.add(new Option(v, v)));
     s.value = slot;
-    s.onchange = () => cmd("load_world", { slot: s.value });
+    s.onchange = () => cmd("load_world", { slot: s.value, generation });
     p.append(s);
+    button("Spielstand speichern", () => {
+      const key = prompt("Name des Spielstands")?.trim();
+      if (!key) return;
+      const existing = saves.find(v => v.toLowerCase() === key.toLowerCase());
+      if (existing && !confirm("„"+existing+"“ überschreiben?")) return;
+      cmd("save_checkpoint", { slot:existing || key, overwrite:!!existing, generation, steps:poses() });
+    });
+    if (saves.length) {
+      const saved = document.createElement("select");
+      saves.forEach(v => saved.add(new Option(v,v)));
+      p.append(saved);
+      button("Spielstand laden", () => {
+        if (confirm("Aktuellen Raum durch „"+saved.value+"“ ersetzen?"))
+          cmd("restore_checkpoint", {slot:saved.value,generation,steps:poses()});
+      });
+    }
+    button("Raum zurücksetzen", () => {
+      if (confirm("Alle Gegenstände entfernen und den Standardraum herstellen?"))
+        cmd("reset_world",{generation,steps:poses()});
+    });
     button("Kopie", () => {
       let v = prompt("Neuer Weltname");
       if (v && !slots.includes(v)) cmd("save_world", { slot: v });
@@ -422,39 +456,39 @@ function interact() {
     if (l) cmd("update_object", { id: l.o.id, power: l.o.power ? 0 : 8 });
     return;
   }
-  if (i.o.grab && hit.distance < 6) {
+  if (i.o.grab && i.body && hit.distance < 6) {
     held = i;
-    spinVelocity.set(0, 0, 0);
+    grabRotation.copy(i.mesh.quaternion);
     if (xr && hand) hand.getWorldQuaternion(lastHand);
-    throwVelocity.set(0, 0, 0);
     grabOffset
       .copy(i.mesh.position)
       .sub(ray.ray.at(Math.max(1.3, hit.distance), new T.Vector3()));
     dist = Math.max(1.3, hit.distance);
-    if (i.body) i.body.collisionResponse = false;
+    const body = i.body;
+    body.collisionFilterMask = ~player.collisionFilterGroup;
+    body.type = body.constructor.DYNAMIC;
+    body.mass = i.o.mass || 1;
+    body.updateMassProperties();
+    body.wakeUp();
   }
 }
 function release(force = 0) {
   if (!held) return;
   let { mesh, body, o } = held;
   held = null;
-  if (body) {
-    body.collisionResponse = true;
-    body.angularVelocity.copy(spinVelocity);
-    body.velocity.set(
-      ...(force
-        ? ray.ray.direction.clone().multiplyScalar(force)
-        : throwVelocity
-      ).toArray(),
-    );
-    body.wakeUp();
-  }
-  if (!o.mass)
+  body.collisionFilterMask = -1;
+  if (!o.mass || o.behavior!=="none") {
+    body.mass = 0;
+    body.type = body.constructor.STATIC;
+    body.velocity.setZero();
+    body.angularVelocity.setZero();
+    body.updateMassProperties();
     cmd("update_object", {
       id: o.id,
       pos: mesh.position.toArray(),
       rot: mesh.rotation.toArray().slice(0, 3).map(T.MathUtils.radToDeg),
     });
+  } else if (force) body.velocity.copy(ray.ray.direction.clone().multiplyScalar(force));
 }
 let canvas = renderer.domElement;
 $("#play").onclick = () => canvas.requestPointerLock();
@@ -468,7 +502,16 @@ canvas.onmousedown = (e) => {
 };
 canvas.oncontextmenu = (e) => e.preventDefault();
 window.onmouseup = () => release();
+function rotateHeld(x, y, roll) {
+  const view = cam.getWorldQuaternion(new T.Quaternion());
+  const turn = new T.Quaternion().setFromEuler(new T.Euler(x, y, roll, "ZYX"));
+  grabRotation.premultiply(view.clone().multiply(turn).multiply(view.invert())).normalize();
+}
 window.onwheel = (e) => {
+  if (!xr && playing && held && keys.KeyR) {
+    rotateHeld(0, 0, Math.sign(e.deltaY) * Math.PI / 12);
+    return;
+  }
   if (held) dist = T.MathUtils.clamp(dist - e.deltaY * 0.003, 1.3, 8);
 };
 document.onpointerlockchange = () => {
@@ -477,11 +520,16 @@ document.onpointerlockchange = () => {
   keys = {};
   release();
   $("#tip").textContent = playing
-    ? "WASD · Leertaste springen · Linksklick halten · Rechtsklick werfen · Esc Menü"
+    ? "WASD · Linksklick greifen · R + Maus/Mausrad drehen · Rechtsklick werfen · Esc Menü"
     : "Klick in den Raum zum Bewegen　 ·　 Esc für das Menü　 ·　 V zum Sprechen";
 };
 window.onmousemove = (e) => {
   if (playing) {
+    if (!xr && held && keys.KeyR) {
+      const sensitivity = T.MathUtils.degToRad(.35);
+      rotateHeld(e.movementY * sensitivity, e.movementX * sensitivity, 0);
+      return;
+    }
     rig.rotation.y -= e.movementX * 0.002;
     cam.rotation.x = T.MathUtils.clamp(
       cam.rotation.x - e.movementY * 0.002,
@@ -548,8 +596,7 @@ for (let j = 0; j < 2; j++) {
   });
 }
 const lastHand = new T.Quaternion(),
-  spinVelocity = new T.Vector3();
-const throwVelocity = new T.Vector3(),
+  grabRotation = new T.Quaternion(),
   grabOffset = new T.Vector3();
 let lastPaint = 0;
 const surface = document.createElement("canvas");
@@ -665,7 +712,6 @@ renderer.setAnimationLoop((ms) => {
     .multiplyScalar(3.6);
   player.velocity.x = v.x;
   player.velocity.z = v.z;
-  step(dt, ms / 1000, held);
   if (xr && hand) {
     ray.ray.origin.setFromMatrixPosition(hand.matrixWorld);
     ray.ray.direction.set(0, 0, -1).transformDirection(hand.matrixWorld);
@@ -675,56 +721,44 @@ renderer.setAnimationLoop((ms) => {
     false,
   )[0];
   if (held) {
-    let old = held.mesh.position.clone();
     if (xr && hand) {
       let pose = hand.getWorldQuaternion(new T.Quaternion());
       let delta = pose.clone().multiply(lastHand.invert());
       lastHand.copy(pose);
       grabOffset.applyQuaternion(delta);
-      held.mesh.quaternion.premultiply(delta);
-      let axis = new T.Vector3(delta.x, delta.y, delta.z);
-      let angle =
-        2 * Math.atan2(axis.length(), Math.abs(delta.w)) * Math.sign(delta.w);
-      spinVelocity
-        .lerp(
-          axis.normalize().multiplyScalar(angle / Math.max(0.001, dt)),
-          1 - Math.exp(-dt * 28),
-        )
-        .clampLength(0, 12);
+      grabRotation.premultiply(delta);
     }
-    ray.ray.at(dist, held.mesh.position).add(grabOffset);
-    throwVelocity
-      .lerp(
-        held.mesh.position.clone().sub(old).divideScalar(Math.max(0.001, dt)),
-        1 - Math.exp(-dt * 28),
-      )
-      .clampLength(0, 13);
-    if (held.body) {
-      held.body.wakeUp();
-      held.body.position.copy(held.mesh.position);
-      held.body.quaternion.copy(held.mesh.quaternion);
-      held.body.velocity.setZero();
-      held.body.angularVelocity.setZero();
-    }
+    const body = held.body;
+    const gain = (1-Math.exp(-34*dt))/Math.max(.001,dt);
+    const target = ray.ray.at(dist,new T.Vector3()).add(grabOffset);
+    const velocity = target.sub(held.mesh.position).multiplyScalar(gain).clampLength(0,10);
+    const error = grabRotation.clone().multiply(held.mesh.quaternion.clone().invert());
+    const axis = new T.Vector3(error.x,error.y,error.z);
+    const angle = 2*Math.atan2(axis.length(),Math.abs(error.w))*Math.sign(error.w);
+    body.wakeUp();
+    body.velocity.copy(velocity);
+    body.velocity.y += 9.81*Math.min(dt,1/15);
+    body.angularVelocity.copy(axis.normalize().multiplyScalar(angle*gain).clampLength(0,8));
   }
+  step(dt, ms / 1000, held);
   if (items.has(selected)) outline.setFromObject(items.get(selected).mesh);
   renderer.render(scene, cam);
   renderScreens(xr, playing);
 });
-setInterval(() => {
+function poses(onlyResting = false) {
   let steps = [];
   for (let { body: b, o, mesh } of items.values())
     if (
       b &&
       o.mass &&
       o.behavior === "none" &&
-      b.sleepState === 2 &&
+      (!onlyResting || (b.sleepState === 2 && b !== held?.body &&
       (mesh.position.distanceTo(new T.Vector3(...o.pos)) > 0.01 ||
         mesh.quaternion.angleTo(
           new T.Quaternion().setFromEuler(
             new T.Euler(...o.rot.map(T.MathUtils.degToRad)),
           ),
-        ) > 0.01)
+        ) > 0.01)))
     )
       steps.push({
         op: "update_object",
@@ -732,5 +766,9 @@ setInterval(() => {
         pos: mesh.position.toArray(),
         rot: mesh.rotation.toArray().slice(0, 3).map(T.MathUtils.radToDeg),
       });
-  if (steps.length) cmd("settle", { steps: steps.slice(0, 100) });
+  return steps;
+}
+setInterval(() => {
+  const steps = poses(true);
+  if (steps.length) cmd("settle", { steps: steps.slice(0, 100), generation });
 }, 1500);

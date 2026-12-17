@@ -17,6 +17,7 @@ public partial class SpatialClient
     readonly Dictionary<string,Vector2> panelSizes=new();
 
     void StopSource(){
+        controlDesktop=false;
         desktop?.Dispose(); desktop=null;
         if(screen) PaintPanels();
     }
@@ -51,7 +52,7 @@ public partial class SpatialClient
     }
 
     void SyncPanels(string slot){
-        if(displaySlot!=slot){StopSource();displaySlot=slot;}
+        if(displaySlot!=slot){StopSource();CloseDock();displaySlot=slot;}
         foreach(var key in new List<string>(panels.Keys)){
             var r=panels[key];
             if(r && r.gameObject.activeInHierarchy && state.TryGetValue(key,out var item) &&
@@ -89,7 +90,10 @@ public partial class SpatialClient
     }
 
     void DesktopTick(UnityEngine.InputSystem.Keyboard keys){
-        if(keys!=null && keys.f4Key.wasPressedThisFrame)ToggleSource();
+        if(keys!=null && keys.f4Key.wasPressedThisFrame) {
+            ToggleSource();
+            if(menu && page==Page.Screens) DrawMenu();
+        }
         if(desktop==null || Time.unscaledTime<nextCapture)return;
         nextCapture=Time.unscaledTime+.0667f;
         foreach(var pair in panels){
@@ -106,22 +110,4 @@ public partial class SpatialClient
         Send(JsonUtility.ToJson(new Link{id=id,display=item.display=="desktop"?"normal":"desktop"}));
     }
 
-    void DisplayMenu(){
-        if(monitors==null)monitors=DesktopSource.Displays();
-        GUILayout.BeginHorizontal();
-        if(monitors.Count>0){
-            var b=monitors[monitorIndex];
-            if(GUILayout.Button("Monitor "+(monitorIndex+1)+" · "+(b.right-b.left)+"×"+(b.bottom-b.top))){
-                StopSource(); monitorIndex=(monitorIndex+1)%monitors.Count;
-            }
-        }
-        if(GUILayout.Button(desktop==null?"Lokal freigeben  F4":"Spiegelung aus  F4"))ToggleSource();
-        GUILayout.EndHorizontal();
-        GUILayout.Label("Monitorbild zuweisen oder entfernen");
-        GUILayout.BeginHorizontal();
-        if(GUILayout.Button("TV"))LinkDisplay(activeTV);
-        if(GUILayout.Button("Decke"))LinkDisplay("studio_ceiling");
-        if(GUILayout.Button("Auswahl"))LinkDisplay(selected);
-        GUILayout.EndHorizontal();
-    }
 }

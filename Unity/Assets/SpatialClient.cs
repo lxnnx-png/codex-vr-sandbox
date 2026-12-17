@@ -8,8 +8,6 @@ using System.Threading.Tasks;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.XR;
-using XRDevices = UnityEngine.XR.InputDevices;
-using Features = UnityEngine.XR.CommonUsages;
 
 public partial class SpatialClient : MonoBehaviour
 {
@@ -19,13 +17,39 @@ public partial class SpatialClient : MonoBehaviour
         public float mass, power, roughness, emission;
         public bool grab, displayOff, lightOff;
     }
-    [Serializable] class World { public Item[] objects; }
-    [Serializable] class Message { public bool snapshot; public World world; public string status, error, shot, tvInfo, slot; public bool busy; }
+    [Serializable] class Room { public float[] pos, size; }
+    [Serializable] class World { public Item[] objects; public Room[] rooms; }
+    [Serializable] class Message {
+        public string[] models, slots, saves;
+        public bool snapshot, busy;
+        public int roomGeneration;
+        public World world;
+        public string status, error, shot, tvInfo, slot, roomInfo;
+    }
     [Serializable] class Context { public float[] position, direction, point; public string selected, pointed; public bool desktopEnabled; }
     [Serializable] class Packet { public Context context; }
     [Serializable] class Move { public string name = "update_object", id; public float[] pos, rot; }
-    [Serializable] class Settle { public string name="settle"; public Move[] steps; }
-    [Serializable] class Request { public string prompt; }
+    [Serializable] class Settle { public string name="settle"; public Move[] steps; public int generation; }
+    [Serializable] class Request { public string prompt, model; }
+    string[] models = Array.Empty<string>();
+    string model = "";
+    void SelectModel(string value)
+    {
+        model = value;
+        PlayerPrefs.SetString("CodexModel",model);
+        PlayerPrefs.Save();
+    }
+    void Submit()
+    {
+        var prompt = CodexRoute.Prompt(input);
+        if (busy) Send("{\"cancel\":true}");
+        else if (prompt.Length==0) status="Gib zuerst einen Auftrag ein.";
+        else if (CodexRoute.NeedsComputer(input)) OpenPC(prompt);
+        else if (socket.State==WebSocketState.Open) {
+            Send(JsonUtility.ToJson(new Request{prompt=prompt,model=model}));
+            input="";
+        } else status="Keine Serververbindung";
+    }
     [Serializable] class Spawn {
         public string name="create_object", kind="box", color="#7395ee";
         public float[] pos, size={.65f,.65f,.65f};
@@ -87,10 +111,12 @@ public partial class SpatialClient : MonoBehaviour
     Camera eye;
     Rigidbody held;
     string selected, input = "", status = "Verbinde …";
-    bool menu = true, busy, pressed, turning, smooth;
+    bool menu = true, busy, turning, smooth;
     float pitch=14f, vertical, nextContext;
-    Vector3 previous, velocity, angular, grabOffset;
-    Quaternion previousHand;
+    Vector3 grabTarget, grabOffset;
+    Quaternion grabRotation, initialHand;
+    Collider[] heldShapes;
+    float grabRadius;
     float distance;
     static string Root(Item i) => string.IsNullOrEmpty(i.parent) ? i.id : i.parent;
     static Vector3 Position(float[] v) => new(v[0], v[1], -v[2]);
@@ -111,6 +137,7 @@ public partial class SpatialClient : MonoBehaviour
     async void Start()
     {
         screen=new Texture2D(2,2,TextureFormat.RGB24,false); screen.SetPixels(new[]{Color.black,Color.black,Color.black,Color.black}); screen.Apply();
+        Time.fixedDeltaTime=1f/90f;
         body = gameObject.AddComponent<CharacterController>();
         body.height = 1.75f; body.radius = .26f; body.center = Vector3.up * .88f;
         transform.position = new Vector3(0,.01f,-3);
@@ -119,11 +146,16 @@ public partial class SpatialClient : MonoBehaviour
         eye.nearClipPlane = .04f;
         eye.transform.localPosition = Vector3.up * 1.65f;
         eye.transform.localRotation = Quaternion.Euler(pitch,0,0);
-        RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Flat;
-        RenderSettings.ambientLight = new Color(.57f,.585f,.62f);
+        StartRig();
+        InitInterface();
+        RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Trilight;
+        RenderSettings.ambientSkyColor = new Color(.68f,.75f,.86f);
+        RenderSettings.ambientEquatorColor = new Color(.55f,.61f,.69f);
+        RenderSettings.ambientGroundColor = new Color(.36f,.42f,.52f);
         var sun = new GameObject("Daylight").AddComponent<Light>();
-        sun.type = LightType.Directional; sun.intensity = .62f;
-        sun.shadows = LightShadows.Soft; sun.transform.rotation = Quaternion.Euler(53,38,0);
+        sun.type = LightType.Directional; sun.intensity = .58f;
+        sun.shadows = vr ? LightShadows.Hard : LightShadows.Soft;
+        sun.shadowBias=.04f; sun.shadowNormalBias=.18f; sun.transform.rotation = Quaternion.Euler(53,38,0);
         try {
             int port=int.TryParse(Environment.GetEnvironmentVariable("SPATIAL_PORT"),out int custom)?custom:9417;
             await socket.ConnectAsync(new Uri("ws://127.0.0.1:"+port),stop.Token);
@@ -141,11 +173,28 @@ public partial class SpatialClient : MonoBehaviour
                 try {
                     if(part.MessageType==WebSocketMessageType.Binary){screen.LoadImage(stream.ToArray(),false);continue;}
                     var m=JsonUtility.FromJson<Message>(Encoding.UTF8.GetString(stream.ToArray()));
+                    if(m.models?.Length>0) {
+                        models=Array.FindAll(m.models,id=>id!=null && System.Text.RegularExpressions.Regex.IsMatch(id,@"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$"));
+                        var saved=PlayerPrefs.GetString("CodexModel","");
+                        model=Array.IndexOf(models,saved)>=0?saved:"";
+                        if(menu) DrawMenu();
+                    }
                     if(!string.IsNullOrEmpty(m.tvInfo)) tvInfo=m.tvInfo;
                     if (m.snapshot && m.world?.objects!=null) {
-                        Sync(m.world);
+                        bool changed = roomGeneration!=0 && roomGeneration!=m.roomGeneration;
+                        if(changed) {
+                            StopSource();
+                            CloseDock();
+                            selected=null;
+                            held=null;
+                            heldShapes=null;
+                            if(watching) Navigate(Page.Screens);
+                        }
+                        Sync(m.world,changed);
                         RefreshScreens();
                         SyncPanels(m.slot);
+                        if(changed) ReturnToRoom(m.world);
+                        UpdateSaves(m);
                         if (status=="Würfel angefordert …") status="Welt aktualisiert";
                         Debug.Log("Spatial sync: "+state.Count+" parts, "+objects.Count+" roots");
                     }
@@ -169,8 +218,24 @@ public partial class SpatialClient : MonoBehaviour
         catch(Exception e) { status = e.Message; Debug.LogException(e); }
         finally { mutex.Release(); }
     }
-    void OnDestroy() { StopSource(); Destroy(screen); stop.Cancel(); socket.Dispose(); Cursor.lockState = CursorLockMode.None; }
-    void Sync(World w)
+    void OnDestroy() { Application.onBeforeRender -= LateHands; CloseInterface(); StopSource(); Destroy(screen); stop.Cancel(); socket.Dispose(); Cursor.lockState = CursorLockMode.None; }
+    void ReturnToRoom(World world)
+    {
+        var spawn=new Vector3(0,.01f,-3);
+        if(world.rooms?.Length>0) {
+            var room=world.rooms[0];
+            spawn=Position(room.pos)+Vector3.up*.01f-Vector3.forward*Mathf.Min(3,room.size[2]*.25f);
+        }
+        var offset=Vector3.ProjectOnPlane(eye.transform.position-transform.position,Vector3.up);
+        var delta=spawn-offset-transform.position;
+        body.enabled=false;
+        transform.position+=delta;
+        body.enabled=true;
+        vertical=0;
+        if(vr && menu) menuCenter+=delta;
+    }
+
+    void Sync(World w,bool rebuild=false)
     {
 
         // One unscaled transform and one Rigidbody per assembly.
@@ -178,7 +243,7 @@ public partial class SpatialClient : MonoBehaviour
         var next = new Dictionary<string,Item>();
         foreach(var i in w.objects) {
             next[i.id]=i;
-            if (!state.TryGetValue(i.id,out var old) || JsonUtility.ToJson(old)!=JsonUtility.ToJson(i)) {
+            if (!state.TryGetValue(i.id,out var old) || rebuild || JsonUtility.ToJson(old)!=JsonUtility.ToJson(i)) {
                 dirty.Add(Root(i));
                 if (old!=null) dirty.Add(Root(old));
             }
@@ -186,6 +251,7 @@ public partial class SpatialClient : MonoBehaviour
         foreach(var i in state.Values) if (!next.ContainsKey(i.id)) dirty.Add(Root(i));
         foreach(var id in dirty) {
             if (!objects.TryGetValue(id,out var old)) continue;
+            if (held && held.gameObject == old) held=null;
             foreach(var r in old.GetComponentsInChildren<Renderer>()) Destroy(r.sharedMaterial);
             old.SetActive(false); Destroy(old); objects.Remove(id);
         }
@@ -240,92 +306,186 @@ public partial class SpatialClient : MonoBehaviour
             if (i.kind=="wall") rend.shadowCastingMode=UnityEngine.Rendering.ShadowCastingMode.Off;
         }
     }
+    readonly Collider[] nearby = new Collider[32];
+    void TryGrab(Ray ray, RaycastHit hit, Quaternion hand)
+    {
+        Rigidbody target = null;
+        float range = hit.distance;
+        if (vr) {
+            var palm = Pointer.Palm.position;
+            int count = Physics.OverlapSphereNonAlloc(palm,.115f,nearby,WorldMask);
+            float best = float.MaxValue;
+            for (int i=0; i<count; i++) {
+                var rb = nearby[i].attachedRigidbody;
+                if (!rb || !state.TryGetValue(rb.name,out var root) || !root.grab) continue;
+                float gap = (nearby[i].ClosestPoint(palm) - palm).sqrMagnitude;
+                if (gap >= best) continue;
+                best = gap;
+                target = rb;
+                range = 0;
+            }
+        }
+        if (!target && hit.collider && range < 5) target = hit.rigidbody;
+        if (!target || !state.TryGetValue(target.name,out var item) || !item.grab) return;
+        held = target;
+        selected = item.id;
+        // Even a normally fixed prop participates in the solver while carried.
+        held.isKinematic = false;
+        held.useGravity = false;
+        if (item.mass==0) held.mass=1;
+        held.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+        heldShapes = held.GetComponentsInChildren<Collider>();
+        grabRadius = .1f;
+        foreach (var shape in heldShapes) {
+            if (!shape.enabled) continue;
+            Physics.IgnoreCollision(shape,body,true);
+            grabRadius = Mathf.Max(grabRadius, Vector3.Distance(shape.bounds.center,held.worldCenterOfMass)
+                + shape.bounds.extents.magnitude);
+        }
+        distance = range;
+        grabTarget = held.position;
+        grabOffset = held.position-ray.GetPoint(distance);
+        initialHand = hand;
+        grabRotation = held.rotation;
+        held.linearVelocity = held.angularVelocity = Vector3.zero;
+        held.WakeUp();
+    }
+
+    bool Activate(Item chosen)
+    {
+        var button = string.IsNullOrEmpty(chosen.switchAction) || chosen.switchAction=="none"
+            ? state[Root(chosen)] : chosen;
+        selected = button.id;
+        if (!string.IsNullOrEmpty(button.switchAction) && button.switchAction!="none") {
+            if (button.switchAction.StartsWith("media_"))
+                status = MediaButtons.Press(button.switchAction) ? "Medientaste gesendet" : "Medientaste abgelehnt";
+            else Send(JsonUtility.ToJson(new Press{id=button.id}));
+            return true;
+        }
+        if (chosen.kind=="browser" && chosen.display!="desktop") {
+            FocusTV(chosen.id);
+            return true;
+        }
+        return false;
+    }
+
     void Update()
     {
-        var k = Keyboard.current; DesktopTick(k); var mouse = Mouse.current;
-        bool vr = XRSettings.isDeviceActive;
-        if (k!=null && k.f2Key.wasPressedThisFrame && !vr) SpawnCube();
-        if (k!=null && k.escapeKey.wasPressedThisFrame) { if(watching) watching=false; else menu=!menu; }
-        if(k!=null && k.f3Key.wasPressedThisFrame && !vr){if(watching)watching=false;else FocusTV(activeTV);}
+        var k = Keyboard.current;
+        var mouse = Mouse.current;
+        if (vr && VRStartup.Failed) {
+            vr=false;
+            eye.cullingMask=worldLayers;
+            Application.onBeforeRender-=LateHands;
+            eye.GetComponent<UnityEngine.InputSystem.XR.TrackedPoseDriver>().enabled=false;
+            eye.transform.SetParent(transform,false);
+            eye.transform.localPosition=Vector3.up*1.65f;
+            InitInterface();
+            status="OpenXR fehlt. Verbinde die Quest und starte Spatial erneut.";
+        }
+        DesktopTick(k);
+        if (vr && !ReadTracking()) {
+            if (recording) StopRecording();
+            if (held) ReleaseGrab(true);
+            return;
+        }
+        KeyboardTick(k);
         Cursor.lockState = menu || vr ? CursorLockMode.None : CursorLockMode.Locked;
         Vector2 move = Vector2.zero;
-        bool grip = false, jump = false;
-        Quaternion hand=eye.transform.rotation;
-        Ray ray = new Ray(eye.transform.position,eye.transform.forward);
-        if (vr) {
-            var head = XRDevices.GetDeviceAtXRNode(XRNode.Head);
-            head.TryGetFeatureValue(Features.devicePosition,out var hp);
-            head.TryGetFeatureValue(Features.deviceRotation,out var hr);
-            eye.transform.localPosition = hp + (hp.y<.5f ? Vector3.up*1.65f : Vector3.zero);
-            eye.transform.localRotation = hr;
-            var right = XRDevices.GetDeviceAtXRNode(XRNode.RightHand);
-            XRDevices.GetDeviceAtXRNode(XRNode.LeftHand).TryGetFeatureValue(Features.primary2DAxis,out move);
-            right.TryGetFeatureValue(Features.primary2DAxis,out var stick);
-            if (smooth) transform.Rotate(0,stick.x*100*Time.deltaTime,0);
-            else if (!turning && Mathf.Abs(stick.x)>.65f) transform.Rotate(0,Mathf.Sign(stick.x)*30,0);
-            turning = Mathf.Abs(stick.x)>.45f;
-            right.TryGetFeatureValue(Features.gripButton,out grip);
-            right.TryGetFeatureValue(Features.primaryButton,out jump);
-            if (right.TryGetFeatureValue(Features.devicePosition,out var pos) &&
-                right.TryGetFeatureValue(Features.deviceRotation,out var rot))
-                { hand=transform.rotation*rot; ray = new Ray(transform.TransformPoint(pos + (hp.y<.5f ? Vector3.up*1.65f : Vector3.zero)),transform.rotation*rot*Vector3.forward); }
-        } else if (!menu && k!=null && mouse!=null) {
-            var delta = mouse.delta.ReadValue()*.1f;
-            transform.Rotate(0,delta.x,0); pitch = Mathf.Clamp(pitch-delta.y,-86,86);
-            eye.transform.localRotation = Quaternion.Euler(pitch,0,0);
-            move = new Vector2(k.dKey.ReadValue()-k.aKey.ReadValue(),k.wKey.ReadValue()-k.sKey.ReadValue());
-            jump = k.spaceKey.wasPressedThisFrame; grip = mouse.leftButton.isPressed;
-        }
-        if (body.isGrounded) vertical = jump ? 5 : -1;
-        vertical -= 9.81f*Time.deltaTime;
-        body.Move((transform.TransformDirection(Vector3.ClampMagnitude(new Vector3(move.x,0,move.y),1))*3.5f+Vector3.up*vertical)*Time.deltaTime);
-        if (transform.position.y < -15) { body.enabled=false; transform.position=Vector3.up; body.enabled=true; vertical=0; }
-        bool found = Physics.Raycast(ray,out var hit,30);
-        if (grip && !pressed && found && state.TryGetValue(hit.collider.name,out var chosen)) {
-            var button=string.IsNullOrEmpty(chosen.switchAction)||chosen.switchAction=="none"?state[Root(chosen)]:chosen;
-            if(!string.IsNullOrEmpty(button.switchAction) && button.switchAction!="none"){
-                selected=button.id;
-                if(button.switchAction.StartsWith("media_"))
-                    status=MediaButtons.Press(button.switchAction)?"Medientaste an Windows gesendet":"Windows hat die Medientaste abgelehnt";
-                else Send(JsonUtility.ToJson(new Press{id=button.id}));
-                pressed=true;return;
-            }
-            if(chosen.kind=="browser" && chosen.display!="desktop" && !vr){FocusTV(chosen.id);pressed=true;return;}
-            chosen=state[Root(chosen)]; selected = chosen.id;
-            if (chosen.grab && hit.distance<5) {
-                held=hit.rigidbody;
-                held.collisionDetectionMode=CollisionDetectionMode.Discrete; held.isKinematic=true; held.detectCollisions=false;
-                distance=Mathf.Max(.6f,hit.distance);
-                previous=held.position; grabOffset=previous-ray.GetPoint(distance);
-                previousHand=hand; velocity=angular=Vector3.zero;
+        bool grip=false, jump=false, click=false;
+        if (vr) QuestInput(out move,out jump,out grip,out click);
+        else if (mouse!=null) {
+            click=mouse.leftButton.wasPressedThisFrame;
+            if (!menu && k!=null) {
+                var motion = mouse.delta.ReadValue();
+                if (held && k.rKey.isPressed) {
+                    // Rotate the target in view space, leaving the grip distance and physics drive intact.
+                    var view=eye.transform;
+                    float roll=Mathf.Clamp(mouse.scroll.ReadValue().y,-1f,1f)*15f;
+                    var turn=Quaternion.AngleAxis(roll,view.forward)
+                        * Quaternion.AngleAxis(-motion.x*.35f,view.up)
+                        * Quaternion.AngleAxis(motion.y*.35f,view.right);
+                    grabRotation=(turn*grabRotation).normalized;
+                } else {
+                    transform.Rotate(0,motion.x*.1f,0);
+                    pitch = Mathf.Clamp(pitch-motion.y*.1f,-86,86);
+                    eye.transform.localRotation = Quaternion.Euler(pitch,0,0);
+                }
+                move = new Vector2(k.dKey.ReadValue()-k.aKey.ReadValue(),k.wKey.ReadValue()-k.sKey.ReadValue());
+                jump = k.spaceKey.wasPressedThisFrame;
+                grip = mouse.leftButton.isPressed;
             }
         }
-        pressed = grip;
+        if (state.Count>0) MovePlayer(move,jump);
+        Ray ray = vr && Pointer.Tracked ? Pointer.Ray : new Ray(eye.transform.position,eye.transform.forward);
+        Quaternion hand = vr ? Pointer.Palm.rotation : eye.transform.rotation;
+        bool found = Physics.Raycast(ray,out var hit,30,WorldMask);
+        bool consumed = InterfaceTick(ray,found ? hit.distance : 30,click);
+        if (!consumed && click && found && state.TryGetValue(hit.collider.name,out var chosen))
+            consumed = Activate(chosen);
+        if (!held && grip && !gripHeld && (!consumed || vr) && !menu) TryGrab(ray,hit,hand);
+        gripHeld = grip;
         if (held) {
-            if (grip) {
-                float dt=Mathf.Max(.001f,Time.deltaTime), blend=1-Mathf.Exp(-28*dt);
-                if (vr) {
-                    var delta=hand*Quaternion.Inverse(previousHand);
-                    previousHand=hand;
-                    delta.ToAngleAxis(out float angle,out Vector3 axis);
-                    if (angle>180) angle-=360;
-                    angular=Vector3.Lerp(angular,axis*(angle*Mathf.Deg2Rad/dt),blend);
-                    held.rotation=delta*held.rotation; grabOffset=delta*grabOffset;
-                }
-                var p=ray.GetPoint(distance)+grabOffset;
-                velocity=Vector3.ClampMagnitude(Vector3.Lerp(velocity,(p-previous)/dt,blend),13);
-                held.position = previous = p;
-            } else {
-                var obj = state[held.name]; held.isKinematic = obj.mass==0 || obj.behavior!="none";
-                held.detectCollisions=true;
-                if (!held.isKinematic) {
-                    held.collisionDetectionMode=CollisionDetectionMode.ContinuousDynamic; held.linearVelocity=velocity;
-                    held.angularVelocity=Vector3.ClampMagnitude(angular,12);
-                }
-                else Send(JsonUtility.ToJson(new Move{id=obj.id,pos=XYZ(held.position),rot=Degrees(held.rotation)}));
-                held=null;
-            }
+            if (grip && !menu) {
+                var delta = vr ? hand*Quaternion.Inverse(initialHand) : Quaternion.identity;
+                grabTarget = ray.GetPoint(distance)+delta*grabOffset;
+                targetRotation = delta*grabRotation;
+            } else ReleaseGrab(menu || (vr && !Pointer.Tracked));
         }
+        UpdateWorld(ray,found,hit);
+    }
+
+    Quaternion targetRotation;
+
+    void FixedUpdate()
+    {
+        if (!held) return;
+        // A bounded velocity drive leaves collision resolution and sliding to PhysX.
+        // Match the centre of mass as well as the rotation for asymmetric assemblies.
+        float dt = Time.fixedDeltaTime;
+        float gain = (1f-Mathf.Exp(-34f*dt))/dt;
+        var rotationError = targetRotation * Quaternion.Inverse(held.rotation);
+        rotationError.ToAngleAxis(out float angle,out Vector3 axis);
+        if (angle>180f) angle-=360f;
+        var spin = angle==0 ? Vector3.zero : axis*(angle*Mathf.Deg2Rad*gain);
+        held.angularVelocity = Vector3.ClampMagnitude(spin,Mathf.Min(10f,4f/grabRadius));
+        var radius = held.worldCenterOfMass-held.position;
+        var desired = (grabTarget-held.position)*gain + Vector3.Cross(held.angularVelocity,radius);
+        var speed = Vector3.ClampMagnitude(desired,13f);
+        // Stop the normal component just before a fixed surface, keeping tangential motion.
+        if (speed.sqrMagnitude>.0001f &&
+            held.SweepTest(speed.normalized,out var hit,speed.magnitude*dt+.003f,QueryTriggerInteraction.Ignore) &&
+            (!hit.rigidbody || hit.rigidbody.isKinematic)) {
+            float into = -Vector3.Dot(desired,hit.normal);
+            float allowed = Mathf.Max(0,hit.distance-.003f)/dt *
+                            Mathf.Max(0,-Vector3.Dot(speed.normalized,hit.normal));
+            if (into>allowed)
+                speed = Vector3.ClampMagnitude(desired+hit.normal*(into-allowed),13f);
+        }
+        held.linearVelocity = speed;
+    }
+
+    void ReleaseGrab(bool stopMotion)
+    {
+        var item = state[held.name];
+        foreach (var shape in heldShapes)
+            if (shape && shape.enabled) Physics.IgnoreCollision(shape,body,false);
+        heldShapes = null;
+        held.useGravity = true;
+        // Throw with actual post-contact velocity, never accumulated hand movement behind a wall.
+        if (stopMotion || item.mass==0 || item.behavior!="none")
+            held.linearVelocity = held.angularVelocity = Vector3.zero;
+        if (item.mass==0 || item.behavior!="none") {
+            held.collisionDetectionMode=CollisionDetectionMode.Discrete;
+            held.isKinematic=true;
+            held.mass=Mathf.Max(.01f,item.mass);
+            Send(JsonUtility.ToJson(new Move{id=item.id,pos=XYZ(held.position),rot=Degrees(held.rotation)}));
+        }
+        held=null;
+    }
+
+    void UpdateWorld(Ray ray,bool found,RaycastHit hit)
+    {
         foreach(var pair in state) {
             if (Root(pair.Value)!=pair.Key) continue;
             var t = objects[pair.Key].transform;
@@ -346,51 +506,10 @@ public partial class SpatialClient : MonoBehaviour
                     moves.Add(new Move{id=i.id,pos=XYZ(rb.position),rot=Degrees(rb.rotation)});
                 if (moves.Count>=100) break;
             }
-            if (moves.Count>0) Send(JsonUtility.ToJson(new Settle{steps=moves.ToArray()}));
+            if (moves.Count>0) Send(JsonUtility.ToJson(new Settle{steps=moves.ToArray(),generation=roomGeneration}));
             Send(JsonUtility.ToJson(new Packet{context=new Context{position=XYZ(eye.transform.position),
                 direction=XYZ(ray.direction),point=XYZ(found?hit.point:ray.GetPoint(3)),
                 selected=selected,desktopEnabled=desktop!=null,pointed=found?hit.collider.name:""}}));
         }
     }
-    void OnGUI()
-    {
-        if(desktop!=null) GUI.Box(new Rect(Screen.width-228,8,220,26),"Monitor lokal aktiv · F4 stoppt");
-        if(watching){TVPanel();return;}
-        if (!menu) { GUI.Label(new Rect(Screen.width/2,Screen.height/2,20,20),"+"); return; }
-        GUILayout.BeginArea(new Rect(24,24,420,Mathf.Min(Screen.height-32,418)),GUI.skin.box);
-        GUILayout.Label("Spatial    /    Esc zum Bewegen");
-        var ev=Event.current;
-        bool submit=!busy && ev.type==EventType.KeyDown &&
-            (ev.keyCode==KeyCode.Return || ev.keyCode==KeyCode.KeypadEnter);
-        if(submit) ev.Use();
-        input=GUILayout.TextField(input,6000);
-        bool computer=CodexRoute.NeedsComputer(input);
-        GUILayout.Label(computer?"PC-Auftrag · Freigaben im Terminal":"Spatial · Welt, Bildschirm und Schalter");
-        if (GUILayout.Button(busy?"Abbrechen":"Codex") || submit) {
-            var prompt=CodexRoute.Prompt(input);
-            if(busy) Send("{\"cancel\":true}");
-            else if(prompt.Length==0) status="Gib zuerst einen Auftrag ein.";
-            else if(computer) OpenPC(prompt);
-            else if(socket.State==WebSocketState.Open) {
-                Send(JsonUtility.ToJson(new Request{prompt=prompt}));
-                input="";
-            } else status="Keine Serververbindung";
-        }
-        GUILayout.BeginHorizontal();
-        if (GUILayout.Button("Würfel")) SpawnCube();
-        if (GUILayout.Button("Undo")) Send("{\"name\":\"undo\"}");
-        if (GUILayout.Button("Redo")) Send("{\"name\":\"redo\"}");
-        GUILayout.EndHorizontal();
-        GUILayout.BeginHorizontal();
-        if(GUILayout.Button("Fernseher  F3")) FocusTV(activeTV);
-        GUILayout.EndHorizontal();
-        if(activeTV!=null) GUILayout.Label(tvInfo);
-        DisplayMenu();
-        smooth=GUILayout.Toggle(smooth,"Smooth Turn");
-        GUILayout.Label(status);
-        GUILayout.EndArea();
-    }
 }
-
-
-

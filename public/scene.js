@@ -143,9 +143,9 @@ function placeParts() {
     part.mesh.quaternion.copy(root.quaternion).multiply(part.local);
   }
 }
-export function sync(world) {
+export function sync(world, rebuild = false) {
   for (let [id, i] of items)
-    if (!world.objects.some((o) => o.id === id && keyOf(o, world) === i.key)) {
+    if (rebuild || !world.objects.some((o) => o.id === id && keyOf(o, world) === i.key)) {
       remove(i);
       items.delete(id);
     }
@@ -286,6 +286,7 @@ export function sync(world) {
   }
 }
 export const player = new C.Body({
+  collisionFilterGroup: 2,
   material: new C.Material({ friction: 0, restitution: 0 }),
   mass: 72,
   fixedRotation: true,
@@ -301,7 +302,7 @@ physics.addContactMaterial(
   }),
 );
 export function step(dt, time, held) {
-  physics.step(1 / 60, dt, 4);
+  physics.step(1 / 120, dt, 8);
   rig.position.copy(player.position);
   rig.position.y -= 0.82;
   if (player.position.y < -10) {
@@ -310,8 +311,8 @@ export function step(dt, time, held) {
   }
   for (let i of items.values()) {
     let { mesh: m, body: b, o } = i;
-    if (i === held || !b) continue;
-    if (o.behavior === "none") {
+    if (!b) continue;
+    if (i === held || o.behavior === "none") {
       m.position.copy(b.position);
       m.quaternion.copy(b.quaternion);
       continue;

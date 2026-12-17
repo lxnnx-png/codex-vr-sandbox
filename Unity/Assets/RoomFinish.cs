@@ -25,11 +25,19 @@ static class RoomFinish
         var random=new System.Random(37);
         for(int y=0;y<n;y++) for(int x=0;x<n;x++) {
             float edge=Mathf.Min(Mathf.Min(x,n-1-x),Mathf.Min(y,n-1-y));
-            float grain=(float)(random.NextDouble()-.5)*12;
-            float tone=(floor?204:230)+grain;
-            if(floor) tone-=edge<1?51:edge<2?19:0;
-            else tone-=30*Mathf.Exp(-edge/22f)+14*Mathf.Exp(-edge/105f);
-            pixels[y*n+x]=new Color32((byte)(tone-3),(byte)tone,(byte)(tone+4),255);
+            float grain=(float)(random.NextDouble()-.5)*7;
+            float tone=(floor?185:224)+grain;
+            if(floor) {
+                tone-=edge<1 ? 46 : edge<2 ? 19 : 0;
+                tone+=3*Mathf.Cos((x+y)*Mathf.PI*2/n);
+            } else {
+                float seam=Mathf.Abs(x%256-128);
+                tone-=34*Mathf.Exp(-edge/13f)+21*Mathf.Exp(-edge/102f);
+                tone-=seam<1 ? 17 : seam<2 ? 6 : 0;
+                if(edge>13 && edge<17) tone-=21;
+                if(edge>=17 && edge<20) tone+=9;
+            }
+            pixels[y*n+x]=new Color32((byte)(tone-5),(byte)tone,(byte)(tone+6),255);
         }
         tex.SetPixels32(pixels);
         tex.Apply(true,true);

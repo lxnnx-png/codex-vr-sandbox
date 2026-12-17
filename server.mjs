@@ -3,6 +3,21 @@ const tv = new Television();
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
+import os from "node:os";
+
+// Use the signed-in CLI's visible model list. A missing cache leaves the CLI default available.
+function availableModels() {
+  const home = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  try {
+    const cache = JSON.parse(fs.readFileSync(path.join(home, "models_cache.json"), "utf8"));
+    return cache.models
+      .filter((m) => m.visibility === "list" && /^[a-z0-9][a-z0-9._-]{0,79}$/i.test(m.slug))
+      .map((m) => m.slug);
+  } catch {
+    return [];
+  }
+}
+const models = availableModels();
 import { spawn } from "node:child_process";
 import { WebSocketServer } from "ws";
 import { apply, fresh, schema } from "./world.mjs";
@@ -13,6 +28,7 @@ const port = Number(process.env.SPATIAL_PORT || 9417),
   base = "http://" + host,
   dir = process.env.SPATIAL_DATA || "data";
 fs.mkdirSync(dir + "/assets", { recursive: true });
+fs.mkdirSync(dir + "/saves", { recursive: true });
 const read = (p) => JSON.parse(fs.readFileSync(dir + "/" + p, "utf8"));
 function write(p, v) {
   let f = dir + "/" + p;
@@ -25,6 +41,7 @@ let slot = fs.existsSync(dir + "/active") ? read("active") : "Studio",
     : fresh();
 let past = [],
   future = [],
+  roomGeneration = 1,
   context = {},
   job,
   status = "",
@@ -34,6 +51,11 @@ function state() {
     snapshot: true,
     world,
     slot,
+    roomGeneration,
+    saves: fs.readdirSync(dir + "/saves")
+      .filter((x) => x.endsWith(".json"))
+      .map((x) => x.slice(0, -5))
+      .sort((a,b) => a.localeCompare(b,"de",{numeric:true})),
     slots: fs
       .readdirSync(dir)
       .filter((x) => x.endsWith(".json"))
@@ -48,7 +70,24 @@ function save() {
   write(slot + ".json", world);
   write("active", slot);
 }
-function edit({ name, steps, slot: key, data, ...args }) {
+function withPhysics(source, steps, limit) {
+  if (!Array.isArray(steps) || steps.length > limit) throw Error("Physik");
+  const next = structuredClone(source);
+  const byId = new Map(next.objects.map(o => [o.id,o]));
+  for (const step of steps) {
+    const obj = byId.get(step.id);
+    if (obj?.mass && !obj.parent && obj.behavior === "none") {
+      obj.pos = step.pos;
+      obj.rot = step.rot || obj.rot;
+    }
+  }
+  return schema.parse(next);
+}
+function edit({ name, steps, slot: key, data, generation, ...args }) {
+  if (generation != null && generation !== roomGeneration) {
+    if (name === "settle") return {slot};
+    throw Error("Raum wurde inzwischen gewechselt.");
+  }
   if (name === "press_object") {
     const button = world.objects.find((o) => o.id === args.id),
       op = button?.switchAction;
@@ -84,19 +123,54 @@ function edit({ name, steps, slot: key, data, ...args }) {
       }, 4500);
     });
   let ids = [];
-  if (name === "save_world" || name === "load_world") {
+  const checkpoint = name === "save_checkpoint" || name === "restore_checkpoint";
+  if (checkpoint || name === "save_world" || name === "load_world") {
     if (
       typeof key !== "string" ||
       !/^[a-zA-Z0-9äöüÄÖÜß _-]{1,40}$/.test(key || "")
     )
       throw Error("Ungültiger Weltname");
+    if (checkpoint && (key.trim() !== key || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(key)))
+      throw Error("Bitte einen anderen Namen wählen.");
+  }
+  if (name === "save_checkpoint") {
+    const file = "saves/" + key + ".json";
+    if (fs.existsSync(path.join(dir,file)) && args.overwrite !== true)
+      throw Error("Spielstand existiert bereits.");
+    write(file,withPhysics(world,steps ?? [],500));
+    send({ ...state(), roomInfo: "Gespeichert · " + key });
+    return {slot};
+  }
+  if (name === "load_world" || name === "restore_checkpoint" || name === "reset_world") {
+    const loadSlot = name === "load_world";
+    if (job && !loadSlot) throw Error("Bitte den laufenden Codex-Auftrag zuerst beenden.");
+    const reset = name === "reset_world";
+    const file = (loadSlot ? "" : "saves/") + key + ".json";
+    const next = reset ? fresh() : schema.parse(read(file));
+    if (loadSlot) {
+      write("active",key);
+      slot = key;
+      past = [];
+    } else {
+      const previous = withPhysics(world,steps ?? [],500);
+      write(slot + ".json",next);
+      past.push(previous);
+      if (past.length > 60) past.shift();
+    }
+    future = [];
+    world = next;
+    context = {};
+    roomGeneration++;
+    const roomInfo = reset ? "Raum zurückgesetzt · Rückgängig im Codex-Menü" : "Geladen · " + key;
+    send({ ...state(), roomInfo });
+    return { slot, ids };
+  }
+  if (name === "save_world") {
     if (
-      name === "save_world" &&
       key !== slot &&
       fs.existsSync(dir + "/" + key + ".json")
     )
       throw Error("Name schon belegt");
-    if (name === "load_world") world = schema.parse(read(key + ".json"));
     slot = key;
     past = [];
     future = [];
@@ -106,21 +180,14 @@ function edit({ name, steps, slot: key, data, ...args }) {
     dest.push(world);
     world = src.pop();
   } else {
-    let next = structuredClone(world);
     if (name === "settle") {
-      if (!Array.isArray(steps) || steps.length > 100) throw Error("Physik");
-      for (let s of steps) {
-        let obj = next.objects.find((o) => o.id === s.id);
-        if (obj?.mass && obj.behavior === "none") {
-          obj.pos = s.pos;
-          obj.rot = s.rot || obj.rot;
-        }
-      }
-      world = schema.parse(next);
+      world = withPhysics(world,steps,100);
       save();
       send(state());
       return { slot };
-    } else if (name === "import") next = schema.parse(data);
+    }
+    let next = structuredClone(world);
+    if (name === "import") next = schema.parse(data);
     else ids = apply(next, name === "batch" ? steps : [{ op: name, ...args }]);
     past.push(world);
     if (past.length > 60) past.shift();
@@ -135,7 +202,8 @@ function report(t) {
   status = t;
   send({ status, busy: !!job });
 }
-function ask(prompt, ref) {
+function ask(prompt, ref, model) {
+  if (model && !models.includes(model)) throw Error("Unbekanntes Codex-Modell");
   if (
     job ||
     typeof prompt !== "string" ||
@@ -161,6 +229,7 @@ function ask(prompt, ref) {
     "-c",
     config,
   ];
+  if (model) args.push("--model", model);
   if (ref && state().assets.includes(ref) && /\.(png|jpe?g|webp)$/.test(ref))
     args.push("-i", path.resolve(dir, "assets", ref));
   let p = (job = spawn("codex", [...args, "-"], {
@@ -285,7 +354,7 @@ const ws = new WebSocketServer({
 ws.on("connection", (c) => {
   c.on("error", () => {});
   c.on("close", () => tv.detach(c));
-  c.send(JSON.stringify({ ...state(), status, busy: !!job }));
+  c.send(JSON.stringify({ ...state(), models, status, busy: !!job }));
   c.on("message", (raw) => {
     try {
       let m = JSON.parse(raw);
@@ -294,7 +363,7 @@ ws.on("connection", (c) => {
       else if (m.shot) {
         screens.get(m.shot)?.(m.image);
         screens.delete(m.shot);
-      } else if (m.prompt) ask(m.prompt, m.ref);
+      } else if (m.prompt) ask(m.prompt, m.ref, m.model);
       else if (m.cancel && job) {
         spawn("taskkill", ["/PID", String(job.pid), "/T", "/F"], {
           windowsHide: true,
@@ -352,4 +421,3 @@ server.listen(port, "127.0.0.1", () => {
   if (process.argv.includes("--open"))
     spawn("explorer.exe", [base], { windowsHide: true });
 });
-
